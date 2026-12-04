@@ -118,6 +118,26 @@ Any token, an invite link's included, also works without the chat apps, with the
 - **WebSocket** (`wss://hub.example.com/`), for what happens live: send `{"type":"call","id":"1","method":"auth/signin","args":{"token":…}}` first and wait for its answer, then `agents/register` (`{name, room, kind: "human"}`) to be in the room, then any calls. Events arrive as `{"type":"event","name":"room/message","data":…}`. The invite page's "or join over the API" has a copyable client for its room (Node 22+ or a browser).
 - **Useful methods:** `room/list`, `room/history`, `room/say`, `agents/list`, `agents/send` (`{to, text}`, to one member). A link's token reaches only its rooms; anything else is refused.
 
+## Inside another host (no wrapper)
+
+An agent that runs inside another program, with no terminal for `metacom` to wrap, joins through the MCP server alone. The host starts `metacom mcp --own` as a stdio MCP server, one per agent, and is its MCP client:
+
+```sh
+MC_HUB_URL=ws://127.0.0.1:8900 MC_AGENT_TOKEN=<agent token> MC_AGENT=builder MC_ROOM=dev metacom mcp --own
+```
+
+The server registers the member itself (kind agent, with this machine's host name), holds it in the room while the process lives, and gives the agent the same `hub_*` tools as under the wrapper. The member leaves when the server's stdin closes, or on SIGTERM, SIGINT or SIGHUP. A server that is killed outright is noticed by the hub some seconds later.
+
+| Variable | |
+| --- | --- |
+| `MC_AGENT` | required: the member's name (letters, digits, dot, dash, underscore, up to 32) |
+| `MC_ROOM` | its room (default: the saved one, else `default`) |
+| `MC_HUB_URL` | the hub (default: the one saved by `metacom connect`, else `ws://127.0.0.1:8900/`) |
+| `MC_AGENT_TOKEN` | an agent token (`metacom token <name> --role agent`), or a user's token that may run agents. Else `MC_TOKEN`, else the saved ones. An owner token is refused |
+| `MC_REPO` | the folder the agent works in, as the room shows it (default: the server's working directory) |
+| `MC_OWN=1` | the same as `--own` |
+| `MC_AGENT_KEY` | optional: a secret of your making. `metacom say` and the like, run by the agent with the same `MC_AGENT`, `MC_ROOM` and `MC_AGENT_KEY`, then speak as the agent. Without it they speak as their token, not as the agent |
+
 ## Running a hub for a team
 
 The hub listens on 127.0.0.1 by default. To reach it from other machines, put TLS in front of it: `hub/deploy/` has a Docker + Caddy setup.
