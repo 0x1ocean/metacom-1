@@ -2,6 +2,8 @@
 
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
+const crypto = require('node:crypto');
+const os = require('node:os');
 const { z } = require('zod');
 const { connect } = require('./client.js');
 const { line, member } = require('./format.js');
@@ -23,15 +25,21 @@ const asksDecision = (body) => {
 
 /// stdio MCP server spawned by the agent (claude --mcp-config). It joins the hub as the same
 /// member as the wrapper, so the agent can read and post in its room while it works.
-const serveMcp = async (config) => {
+/// `own`: no wrapper is there (the agent runs inside another host program, which started this
+/// server and is its MCP client), so the server is the member: it registers it and its
+/// connection is the member's presence.
+const serveMcp = async (config, { own = process.env.MC_OWN === '1' } = {}) => {
+  // a bridge its wrapper started stays a follower whatever else is in its environment: an agent
+  // under the wrapper must not turn into a second owner of its member
+  if (process.env.MC_WRAPPER_PID) own = false;
   const name = process.env.MC_AGENT;
   const room = process.env.MC_ROOM || config.room;
-  if (!name) throw new Error('MC_AGENT is not set; `metacom mcp` is started by the wrapper');
+  if (!name) throw new Error(own ? 'MC_AGENT is not set: the name the agent joins the room under' : 'MC_AGENT is not set; `metacom mcp` is started by the wrapper (or as its own member: metacom mcp --own)');
   const token = config.agentToken || config.token;
   // The wrapper owns the member's presence; the bridge only follows it. Claude Code can hand a
   // session to its background daemon, which keeps this process alive after the wrapper is gone:
   // leave with the wrapper instead of lingering in the room under its name.
-  const wrapper = Number(process.env.MC_WRAPPER_PID);
+  const wrapper = own ? 0 : Number(process.env.MC_WRAPPER_PID);
   if (wrapper) {
     setInterval(() => {
       try {
@@ -53,8 +61,36 @@ const serveMcp = async (config) => {
       }
     }
   };
-  const hub = await connect({ url: config.url, token, onOpen: follow });
-  await follow();
+  // Own mode keeps the rule that only the agent's own processes follow it (speak as it): the hub
+  // gets the hash of a key, as it does from a wrapper. A host that wants `metacom say` in its
+  // agent's shell to speak as the agent sets MC_AGENT_KEY for both; otherwise nobody has the key.
+  const followKey = process.env.MC_AGENT_KEY || crypto.randomBytes(32).toString('base64url');
+  const followHash = crypto.createHash('sha256').update(followKey).digest('base64url');
+  // The hub has a member that just registered as "starting", which a wrapper ends when it sees
+  // the agent's prompt. Nothing reads a screen here: the member is waiting once it has joined,
+  // after every reconnect too.
+  const register = async () => {
+    const joined = await hub.api.agents.register({ name, room, kind: 'agent', host: os.hostname(), repo: process.env.MC_REPO || process.cwd(), followHash });
+    await hub.api.agents.status({ status: 'waiting' });
+    return joined;
+  };
+  const join = own ? register : follow;
+  const hub = await connect({ url: config.url, token, onOpen: join });
+  // as under the wrapper: whatever the host runs could read an owner token and act as the owner
+  if (own && hub.me.role === 'owner' && process.env.MC_ALLOW_OWNER_AGENT !== '1') {
+    hub.m.close();
+    throw new Error('this would run the agent on your owner token. Set MC_AGENT_TOKEN to an agent token: metacom token agents --role agent. MC_ALLOW_OWNER_AGENT=1 overrides, for tests only.');
+  }
+  const leave = () => {
+    hub.m.close();
+    process.exit(0);
+  };
+  // A host that ends its servers with a signal rather than by closing their stdin: the connection
+  // is closed, not cut, so the member is out of the room at once (a cut one the hub notices only
+  // some seconds later). In place before the member joins, so it never joins without it.
+  if (own) for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, leave);
+  const joined = await join();
+  if (own && joined && joined.archived) process.stderr.write(`metacom: ${room} is archived: read-only. ${name} can read it but nothing it posts goes through\n`);
   // attachments come back as local files so the agent can open them with its own tools
   // the first time a message names one of this agent's secrets ($API): how to use it unseen
   const hint = require('./envstore.js').hinter(name, room);
@@ -274,10 +310,7 @@ const serveMcp = async (config) => {
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  process.stdin.on('close', () => {
-    hub.m.close();
-    process.exit(0);
-  });
+  process.stdin.on('close', leave);
 };
 
 module.exports = { serveMcp, asksDecision };
