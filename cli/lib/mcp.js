@@ -1,6 +1,7 @@
 'use strict';
 
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
+const { McpError, ErrorCode } = require('@modelcontextprotocol/sdk/types.js');
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
 const crypto = require('node:crypto');
 const os = require('node:os');
@@ -10,6 +11,9 @@ const { line, member } = require('./format.js');
 const { download, upload } = require('./media.js');
 
 const text = (value) => ({ content: [{ type: 'text', text: value }] });
+
+/// What an agent can be doing, as the hub knows it (hub/lib/hub.js).
+const STATUSES = ['starting', 'working', 'waiting', 'blocked', 'stopped'];
 
 /// Whether a message asks the person for a decision, so a suggested reply would help: a real
 /// question (a sentence ending in "?", outside code and links), or an explicit ask ("approve?",
@@ -69,9 +73,12 @@ const serveMcp = async (config, { own = process.env.MC_OWN === '1' } = {}) => {
   // The hub has a member that just registered as "starting", which a wrapper ends when it sees
   // the agent's prompt. Nothing reads a screen here: the member is waiting once it has joined,
   // after every reconnect too.
+  // What the host last said the agent is doing (metacom/status below); waiting until it says.
+  // Said again after every reconnect: a hub that restarted knows nothing of it.
+  let reported = { status: 'waiting' };
   const register = async () => {
     const joined = await hub.api.agents.register({ name, room, kind: 'agent', host: os.hostname(), repo: process.env.MC_REPO || process.cwd(), followHash });
-    await hub.api.agents.status({ status: 'waiting' });
+    await hub.api.agents.status(reported);
     return joined;
   };
   const join = own ? register : follow;
@@ -307,6 +314,34 @@ const serveMcp = async (config, { own = process.env.MC_OWN === '1' } = {}) => {
       return text(`deleted loop ${id}`);
     },
   );
+
+  // MARK: the host's side (own mode). Requests the MCP client itself sends over this connection.
+  // They are not tools: the model never sees them, and they are refused outside own mode, where
+  // the wrapper reads the status off the agent's screen.
+  if (own) {
+    const request = (method) => z.object({ method: z.literal(method), params: z.any().optional() });
+    const invalid = (message) => new McpError(ErrorCode.InvalidParams, message);
+    // metacom/status { status, reason?, question? }: what the agent is doing, as the wrapper would
+    // have read it. Masked like the wrapper's: a secret this agent holds never reaches the hub.
+    server.server.setRequestHandler(request('metacom/status'), async ({ params }) => {
+      const { status, reason, question } = params && typeof params === 'object' ? params : {};
+      if (!STATUSES.includes(status)) throw invalid(`status must be one of ${STATUSES.join(', ')}`);
+      if (reason !== undefined && reason !== null && typeof reason !== 'string') throw invalid('reason must be a string');
+      let asked;
+      if (status === 'blocked' && question !== undefined && question !== null) {
+        if (typeof question !== 'object' || typeof question.text !== 'string' || !question.text) throw invalid('question must be { text, options?: [{ label }], id? }');
+        const options = (Array.isArray(question.options) ? question.options : []).map((o) => ({ label: mask(String((o && o.label) || '')) }));
+        const said = mask(question.text);
+        // The hub tells one question from the next by its id (12 hex digits). A host that has
+        // none gets one made from what is asked: the same question again is the same question.
+        const id = /^[0-9a-f]{12}$/.test(String(question.id || '')) ? question.id : crypto.createHash('sha256').update(JSON.stringify([said, options])).digest('hex').slice(0, 12);
+        asked = { id, text: said, options };
+      }
+      reported = { status, reason: reason ? mask(reason) : undefined, question: asked };
+      const member = await hub.api.agents.status(reported);
+      return { status: member.status, reason: member.reason || null, question: asked ? asked.id : null };
+    });
+  }
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
