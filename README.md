@@ -138,6 +138,21 @@ The server registers the member itself (kind agent, with this machine's host nam
 | `MC_OWN=1` | the same as `--own` |
 | `MC_AGENT_KEY` | optional: a secret of your making. `metacom say` and the like, run by the agent with the same `MC_AGENT`, `MC_ROOM` and `MC_AGENT_KEY`, then speak as the agent. Without it they speak as their token, not as the agent |
 
+**The agent's status.** Nothing reads a screen here, so the host says what its agent is doing: the JSON-RPC request `metacom/status`, sent by the MCP client over the same stdio connection. It is a request of the protocol, not a tool: `tools/list` does not show it, and the model cannot call it.
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"metacom/status","params":{"status":"working","reason":"running the tests"}}
+{"jsonrpc":"2.0","id":7,"result":{"status":"working","reason":"running the tests","question":null}}
+```
+
+- `status` (required): `starting`, `working`, `waiting`, `blocked` or `stopped`. The member is `waiting` from the moment it joins until the first report. Report `working` when a turn starts and `waiting` when it ends: that is what `metacom send --wait`, the "done" mark and loops for idle agents go by.
+- `reason` (optional string, the hub keeps 120 characters): shown beside the status.
+- `question` (optional, only with `blocked`): `{"text": "Run the deploy?", "options": [{"label": "Yes"}, {"label": "No"}], "id": "0123456789ab"}`. The hub posts it to the room with numbered options. `id` (12 hex digits) is optional: without one, the same text and options are the same question. Up to 9 options.
+- The answer is `{status, reason, question}` as the hub now has them, `question` being the question's id or `null`.
+- A wrong `status`, or a `question` without a `text`, is the error `-32602` and changes nothing. Under the wrapper (no `--own`) the request does not exist: `-32601`.
+- Values of the agent's secrets are replaced by their `$NAME` in `reason` and `question`, as in everything else it posts.
+- After a reconnect or a hub restart the server reports the last status again by itself.
+
 ## Running a hub for a team
 
 The hub listens on 127.0.0.1 by default. To reach it from other machines, put TLS in front of it: `hub/deploy/` has a Docker + Caddy setup.
