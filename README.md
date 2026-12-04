@@ -153,6 +153,38 @@ The server registers the member itself (kind agent, with this machine's host nam
 - Values of the agent's secrets are replaced by their `$NAME` in `reason` and `question`, as in everything else it posts.
 - After a reconnect or a hub restart the server reports the last status again by itself.
 
+**What is sent to the agent.** Under the wrapper a message to the agent is typed into its terminal. Here the server tells the host, with the JSON-RPC notification `notifications/metacom/message`, so the host can start a turn with it:
+
+```json
+{"jsonrpc":"2.0","method":"notifications/metacom/message","params":{"id":"0d7f6a52-1c0e-4c57-9d0c-7b1f6f0f4a11","kind":"command","from":"alice","role":"owner","room":"dev","ts":"2026-01-15T10:42:07.512Z","text":"fix the failing test","line":"10:42:07 alice → builder [command]: fix the failing test"}}
+```
+
+- `id`: the message's id, for the ack. `from`: the sender's name. `role`: the sender's role (`owner`, `user`, `member`, `agent`, `system`). `room`: where it was said. `ts`: when, ISO 8601 UTC.
+- `kind`: `command` (an instruction: start a turn with it), `info` (a note or a reply: no answer is owed) or `control` (see below).
+- `text`: the message's words alone. `line`: the message as `hub_read` prints it, in one line.
+- `files` (only with attachments): `[{"name", "path"}]`, each fetched to a local file (its URL instead of a path if the fetch failed). `loop` (only from a hub loop): its schedule, e.g. `"every 2h"`. `steered` (only on a `control` from someone other than the owner): `true`.
+- **`control`** messages are what the wrapper acts on rather than types: `!answer <question id> <n>` (the reply to the `question` you reported: option `n`, from 1), `!stop`, `!restart`, `!retire`, `!type <text>`, `!/<slash command>`, and `!<text>` (the owner's words, to give the agent as they are). Act on those you support, only when `role` is `owner` or `steered` is `true`, and ack them all.
+- Nothing is sent before the client's `notifications/initialized`. What was queued while the server was not running is announced then.
+- A message is announced again, with the same `id`, after every reconnect and hub restart until it is acked: keep the ids you have taken.
+
+**The ack.** A message stays queued on the hub until the host says it took it, with the request `metacom/ack`; arriving does not ack it. The answer is how many are still queued:
+
+```json
+{"jsonrpc":"2.0","id":8,"method":"metacom/ack","params":{"ids":["0d7f6a52-1c0e-4c57-9d0c-7b1f6f0f4a11"]}}
+{"jsonrpc":"2.0","id":8,"result":{"pending":0}}
+```
+
+`ids` is a list of message ids (one id as a string is taken too); ids not in the queue are ignored. Anything else is the error `-32602`. The hub keeps the last 500 unacked messages of an agent.
+
+**`hub_inbox`**, for a host that does not handle the notification: a tool with no arguments, which the agent itself calls. It returns everything queued, oldest first, one line each as `hub_read` prints it with ` [id <id>]` after it, and acks what it returned; `(nothing waiting)` when the queue is empty.
+
+```json
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"hub_inbox","arguments":{}}}
+{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"10:42:07 alice → builder [command]: fix the failing test [id 0d7f6a52-1c0e-4c57-9d0c-7b1f6f0f4a11]"}]}}
+```
+
+The notification, `metacom/ack` and `hub_inbox` exist only with `--own`: under the wrapper the messages are the wrapper's to type.
+
 ## Running a hub for a team
 
 The hub listens on 127.0.0.1 by default. To reach it from other machines, put TLS in front of it: `hub/deploy/` has a Docker + Caddy setup.
