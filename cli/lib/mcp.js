@@ -82,7 +82,12 @@ const serveMcp = async (config, { own = process.env.MC_OWN === '1' } = {}) => {
     return joined;
   };
   const join = own ? register : follow;
-  const hub = await connect({ url: config.url, token, onOpen: join });
+  // set further down, once there is an MCP client to tell: what is still queued, after a reconnect
+  let rejoined = async () => {};
+  const hub = await connect({ url: config.url, token, onOpen: async () => {
+    await join();
+    await rejoined();
+  } });
   // as under the wrapper: whatever the host runs could read an owner token and act as the owner
   if (own && hub.me.role === 'owner' && process.env.MC_ALLOW_OWNER_AGENT !== '1') {
     hub.m.close();
@@ -101,11 +106,12 @@ const serveMcp = async (config, { own = process.env.MC_OWN === '1' } = {}) => {
   // attachments come back as local files so the agent can open them with its own tools
   // the first time a message names one of this agent's secrets ($API): how to use it unseen
   const hint = require('./envstore.js').hinter(name, room);
-  const local = async (msg) => {
-    if (!Array.isArray(msg.media) || msg.media.length === 0) return line(msg) + hint(msg.text);
-    const files = await Promise.all(msg.media.map((m) => download({ http: config.http, url: m.url }).catch(() => `${config.http}${m.url}`)));
-    return line({ ...msg, media: msg.media.map((m, i) => ({ ...m, url: files[i] })) }) + hint(msg.text);
+  const fetched = async (msg) => {
+    if (!Array.isArray(msg.media) || msg.media.length === 0) return [];
+    return Promise.all(msg.media.map((m) => download({ http: config.http, url: m.url }).catch(() => `${config.http}${m.url}`)));
   };
+  const withFiles = (msg, files) => (files.length ? line({ ...msg, media: msg.media.map((m, i) => ({ ...m, url: files[i] })) }) : line(msg)) + hint(msg.text);
+  const local = async (msg) => withFiles(msg, await fetched(msg));
 
   // local paths the agent wants to hand over: uploaded with the agent's token, attached by url
   // the reply you recommend to the person it is to; they get it ready to send, nobody else sees it
@@ -341,6 +347,66 @@ const serveMcp = async (config, { own = process.env.MC_OWN === '1' } = {}) => {
       const member = await hub.api.agents.status(reported);
       return { status: member.status, reason: member.reason || null, question: asked ? asked.id : null };
     });
+
+    // MARK: what is sent to the agent (own mode). Under the wrapper a command is typed into the
+    // agent's terminal and acked once typed. Here the host is told, and the message stays in the
+    // agent's inbox on the hub until the host acks it (metacom/ack) or the agent takes it
+    // (hub_inbox): never on arrival, so a host that died mid-turn is told again.
+    let ready = false; // the client finished initializing: before that it takes no notifications
+    let told = new Set(); // ids announced on this hub connection, for a message that comes both ways
+    let last = Promise.resolve(); // one at a time, so they are told in the order they came
+    const announce = (msg) => {
+      last = last.then(async () => {
+        if (!ready || told.has(msg.id)) return;
+        told.add(msg.id);
+        const files = await fetched(msg);
+        const params = { id: msg.id, kind: msg.kind, from: msg.from.name, role: msg.from.role, room: msg.room, ts: msg.ts, text: msg.text, line: withFiles(msg, files) };
+        if (files.length) params.files = msg.media.map((m, i) => ({ name: m.name, path: files[i] }));
+        // sent by a hub loop on its schedule, for whoever made it
+        if (msg.loop) params.loop = msg.loop.label || `every ${msg.loop.every}`;
+        // a control command the hub let through for the agent's own user, not the hub owner
+        if (msg.steered) params.steered = true;
+        await server.server.notification({ method: 'notifications/metacom/message', params });
+      }).catch((error) => process.stderr.write(`metacom: could not announce ${msg.id}: ${error.message}\n`));
+      return last;
+    };
+    // everything queued and not acked: when the client is ready, and again after every reconnect
+    // (a hub restart too), since what was announced on the old connection may never have been taken
+    const announceQueued = async () => {
+      if (!ready) return;
+      told = new Set();
+      for (const msg of await hub.api.agents.inbox()) await announce(msg);
+    };
+    hub.api.agents.on('message', announce);
+    rejoined = announceQueued;
+    server.server.oninitialized = () => {
+      ready = true;
+      announceQueued().catch((error) => process.stderr.write(`metacom: could not read the inbox: ${error.message}\n`));
+    };
+
+    // metacom/ack { ids }: the host took these (started a turn with them); off the hub's queue
+    server.server.setRequestHandler(request('metacom/ack'), async ({ params }) => {
+      const given = params && typeof params === 'object' ? params.ids : undefined;
+      const ids = typeof given === 'string' ? [given] : given;
+      if (!Array.isArray(ids) || !ids.length || ids.some((id) => typeof id !== 'string' || !id)) throw invalid('ids must be a message id or a list of them');
+      const { pending } = await hub.api.agents.ack({ ids });
+      return { pending };
+    });
+
+    // for a host that ignores the notification: its agent can still ask. Not there under the
+    // wrapper, where taking a message here would take it from the wrapper about to type it.
+    server.tool(
+      'hub_inbox', 'What was sent to you and is still waiting: instructions (command), notes (info) and the owner\'s control commands, oldest first, with ids. Reading them marks them received: each is returned once.',
+      {},
+      async () => {
+        const queued = await hub.api.agents.inbox();
+        if (!queued.length) return text('(nothing waiting)');
+        const lines = await Promise.all(queued.map(async (m) => `${await local(m)} [id ${m.id}]`));
+        // only what is returned: one that arrived meanwhile stays queued
+        await hub.api.agents.ack({ ids: queued.map((m) => m.id) });
+        return text(lines.join('\n'));
+      },
+    );
   }
 
   const transport = new StdioServerTransport();
